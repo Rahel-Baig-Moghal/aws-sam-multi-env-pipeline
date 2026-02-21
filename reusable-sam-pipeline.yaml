@@ -1,0 +1,610 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Reusable multi-environment CI/CD Pipeline for AWS SAM applications.
+  Source → Build → DeployDev → ApproveStaging → DeployStaging → ApproveProd → DeployProd.
+  Same build artifact is promoted through all environments.
+
+# ═══════════════════════════════════════════════
+#  Parameters
+# ═══════════════════════════════════════════════
+Parameters:
+  RepositoryName:
+    Type: String
+    Default: my-serverless-repo
+    Description: Name of the CodeCommit repository.
+
+  BranchName:
+    Type: String
+    Default: main
+    Description: Branch that triggers the pipeline.
+
+  ApplicationName:
+    Type: String
+    Default: my-serverless-app
+    Description: >
+      Logical name used to derive stack names, bucket prefix,
+      and resource naming across all environments.
+
+  StagingApprovalEmail:
+    Type: String
+    Description: Email address that receives staging approval notifications.
+    AllowedPattern: "^[\\w.+-]+@[\\w.-]+\\.[a-zA-Z]{2,}$"
+    ConstraintDescription: Must be a valid email address.
+
+  ProdApprovalEmail:
+    Type: String
+    Description: Email address that receives production approval notifications.
+    AllowedPattern: "^[\\w.+-]+@[\\w.-]+\\.[a-zA-Z]{2,}$"
+    ConstraintDescription: Must be a valid email address.
+
+# ═══════════════════════════════════════════════
+#  Resources
+# ═══════════════════════════════════════════════
+Resources:
+
+  # ── S3 Artifact Bucket ──────────────────────
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ApplicationName}-pipeline-artifacts-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+      LifecycleConfiguration:
+        Rules:
+          - Id: CleanUpOldArtifacts
+            Status: Enabled
+            ExpirationInDays: 90
+
+  # ── SNS: Approval Topics ────────────────────
+  StagingApprovalTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ApplicationName}-staging-approval"
+
+  StagingApprovalSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref StagingApprovalTopic
+      Protocol: email
+      Endpoint: !Ref StagingApprovalEmail
+
+  ProdApprovalTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${ApplicationName}-prod-approval"
+
+  ProdApprovalSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref ProdApprovalTopic
+      Protocol: email
+      Endpoint: !Ref ProdApprovalEmail
+
+  # ═══════════════════════════════════════════
+  #  IAM Roles
+  # ═══════════════════════════════════════════
+
+  # ── IAM: CodePipeline Service Role ──────────
+  CodePipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ApplicationName}-codepipeline-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodePipelinePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # S3 artifact access
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:GetBucketVersioning
+                Resource:
+                  - !GetAtt ArtifactBucket.Arn
+                  - !Sub "${ArtifactBucket.Arn}/*"
+              # CodeCommit pull
+              - Effect: Allow
+                Action:
+                  - codecommit:GetBranch
+                  - codecommit:GetCommit
+                  - codecommit:UploadArchive
+                  - codecommit:GetUploadArchiveStatus
+                  - codecommit:CancelUploadArchive
+                Resource: !Sub "arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${RepositoryName}"
+              # CodeBuild trigger
+              - Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                Resource: !GetAtt CodeBuildProject.Arn
+              # CloudFormation deploy – all three environment stacks
+              - Effect: Allow
+                Action:
+                  - cloudformation:CreateStack
+                  - cloudformation:DeleteStack
+                  - cloudformation:DescribeStacks
+                  - cloudformation:UpdateStack
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:SetStackPolicy
+                  - cloudformation:ValidateTemplate
+                Resource:
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ApplicationName}-dev-stack/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ApplicationName}-staging-stack/*"
+                  - !Sub "arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ApplicationName}-prod-stack/*"
+              # Pass the CFN execution role
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CloudFormationExecutionRole.Arn
+              # SNS – publish approval notifications
+              - Effect: Allow
+                Action: sns:Publish
+                Resource:
+                  - !Ref StagingApprovalTopic
+                  - !Ref ProdApprovalTopic
+
+  # ── IAM: CodeBuild Service Role ─────────────
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ApplicationName}-codebuild-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CodeBuildPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # CloudWatch Logs
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/codebuild/${ApplicationName}-build:*"
+              # S3 – read/write pipeline artifacts + SAM packaged artifacts
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                Resource:
+                  - !GetAtt ArtifactBucket.Arn
+                  - !Sub "${ArtifactBucket.Arn}/*"
+
+  # ── IAM: CloudFormation Execution Role ──────
+  CloudFormationExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ApplicationName}-cfn-exec-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CloudFormationDeployPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Lambda – all environments
+              - Effect: Allow
+                Action:
+                  - lambda:CreateFunction
+                  - lambda:DeleteFunction
+                  - lambda:GetFunction
+                  - lambda:GetFunctionConfiguration
+                  - lambda:UpdateFunctionCode
+                  - lambda:UpdateFunctionConfiguration
+                  - lambda:AddPermission
+                  - lambda:RemovePermission
+                  - lambda:InvokeFunction
+                  - lambda:ListTags
+                  - lambda:TagResource
+                  - lambda:UntagResource
+                  - lambda:PublishVersion
+                  - lambda:CreateAlias
+                  - lambda:DeleteAlias
+                  - lambda:UpdateAlias
+                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${ApplicationName}-*"
+              # IAM – roles for Lambda execution roles (all environments)
+              - Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PassRole
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:GetRolePolicy
+                Resource: !Sub "arn:aws:iam::${AWS::AccountId}:role/${ApplicationName}-*"
+              # API Gateway
+              - Effect: Allow
+                Action:
+                  - apigateway:GET
+                  - apigateway:POST
+                  - apigateway:PUT
+                  - apigateway:DELETE
+                  - apigateway:PATCH
+                Resource:
+                  - !Sub "arn:aws:apigateway:${AWS::Region}::/restapis"
+                  - !Sub "arn:aws:apigateway:${AWS::Region}::/restapis/*"
+                  - !Sub "arn:aws:apigateway:${AWS::Region}::/tags/*"
+              # CloudFormation – manage its own stack transforms
+              - Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStacks
+                Resource: "*"
+              # S3 – read packaged artifacts
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "${ArtifactBucket.Arn}/*"
+
+  # ── IAM: EventBridge → CodePipeline Role ────
+  EventBridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ApplicationName}-eventbridge-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: StartPipeline
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: codepipeline:StartPipelineExecution
+                Resource: !Sub "arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}"
+
+  # ═══════════════════════════════════════════
+  #  CodeBuild
+  # ═══════════════════════════════════════════
+  CodeBuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub "${ApplicationName}-build"
+      Description: !Sub "Builds and packages the ${ApplicationName} SAM application"
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      TimeoutInMinutes: 15
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: S3_BUCKET
+            Value: !Ref ArtifactBucket
+          - Name: APP_NAME
+            Value: !Ref ApplicationName
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+
+          env:
+            exported-variables:
+              - COMMIT_SHA
+
+          phases:
+            install:
+              runtime-versions:
+                python: 3.11
+              commands:
+                - echo "Installing AWS SAM CLI..."
+                - pip install --upgrade aws-sam-cli
+
+            build:
+              commands:
+                - echo "Building SAM application..."
+                - sam build
+
+            post_build:
+              commands:
+                - echo "Packaging SAM application..."
+                - >-
+                  sam package
+                  --s3-bucket $S3_BUCKET
+                  --s3-prefix $APP_NAME
+                  --output-template-file packaged.yaml
+                - export COMMIT_SHA=$CODEBUILD_RESOLVED_SOURCE_VERSION
+                - echo "Packaged artifact from commit $COMMIT_SHA"
+
+          artifacts:
+            type: zip
+            files:
+              - packaged.yaml
+
+  # ═══════════════════════════════════════════
+  #  CodePipeline  (7 stages)
+  # ═══════════════════════════════════════════
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub "${ApplicationName}-pipeline"
+      RoleArn: !GetAtt CodePipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucket
+      RestartExecutionOnUpdate: false
+      Stages:
+
+        # ────────────────────────────────────
+        #  Stage 1 — Source
+        # ────────────────────────────────────
+        - Name: Source
+          Actions:
+            - Name: CodeCommitSource
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeCommit
+                Version: "1"
+              Configuration:
+                RepositoryName: !Ref RepositoryName
+                BranchName: !Ref BranchName
+                PollForSourceChanges: false
+              OutputArtifacts:
+                - Name: SourceOutput
+              RunOrder: 1
+
+        # ────────────────────────────────────
+        #  Stage 2 — Build & Package
+        # ────────────────────────────────────
+        - Name: Build
+          Actions:
+            - Name: SAMBuildAndPackage
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: "1"
+              Configuration:
+                ProjectName: !Ref CodeBuildProject
+              InputArtifacts:
+                - Name: SourceOutput
+              OutputArtifacts:
+                - Name: BuildOutput
+              RunOrder: 1
+
+        # ────────────────────────────────────
+        #  Stage 3 — Deploy to DEV (auto)
+        # ────────────────────────────────────
+        - Name: DeployDev
+          Actions:
+            - Name: CreateChangeSet-Dev
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: "1"
+              Configuration:
+                ActionMode: CHANGE_SET_REPLACE
+                StackName: !Sub "${ApplicationName}-dev-stack"
+                ChangeSetName: !Sub "${ApplicationName}-dev-changeset"
+                TemplatePath: BuildOutput::packaged.yaml
+                Capabilities: CAPABILITY_IAM,CAPABILITY_NAMED_IAM,CAPABILITY_AUTO_EXPAND
+                RoleArn: !GetAtt CloudFormationExecutionRole.Arn
+                ParameterOverrides: '{"Stage": "dev"}'
+              InputArtifacts:
+                - Name: BuildOutput
+              RunOrder: 1
+
+            - Name: ExecuteChangeSet-Dev
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: "1"
+              Configuration:
+                ActionMode: CHANGE_SET_EXECUTE
+                StackName: !Sub "${ApplicationName}-dev-stack"
+                ChangeSetName: !Sub "${ApplicationName}-dev-changeset"
+              RunOrder: 2
+
+        # ────────────────────────────────────
+        #  Stage 4 — Approve Staging
+        # ────────────────────────────────────
+        - Name: ApproveStaging
+          Actions:
+            - Name: StagingApproval
+              ActionTypeId:
+                Category: Approval
+                Owner: AWS
+                Provider: Manual
+                Version: "1"
+              Configuration:
+                NotificationArn: !Ref StagingApprovalTopic
+                CustomData: !Sub >-
+                  Approve deployment of ${ApplicationName} to STAGING?
+                  Dev stack: ${ApplicationName}-dev-stack is live.
+              RunOrder: 1
+
+        # ────────────────────────────────────
+        #  Stage 5 — Deploy to STAGING
+        # ────────────────────────────────────
+        - Name: DeployStaging
+          Actions:
+            - Name: CreateChangeSet-Staging
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: "1"
+              Configuration:
+                ActionMode: CHANGE_SET_REPLACE
+                StackName: !Sub "${ApplicationName}-staging-stack"
+                ChangeSetName: !Sub "${ApplicationName}-staging-changeset"
+                TemplatePath: BuildOutput::packaged.yaml
+                Capabilities: CAPABILITY_IAM,CAPABILITY_NAMED_IAM,CAPABILITY_AUTO_EXPAND
+                RoleArn: !GetAtt CloudFormationExecutionRole.Arn
+                ParameterOverrides: '{"Stage": "staging"}'
+              InputArtifacts:
+                - Name: BuildOutput
+              RunOrder: 1
+
+            - Name: ExecuteChangeSet-Staging
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: "1"
+              Configuration:
+                ActionMode: CHANGE_SET_EXECUTE
+                StackName: !Sub "${ApplicationName}-staging-stack"
+                ChangeSetName: !Sub "${ApplicationName}-staging-changeset"
+              RunOrder: 2
+
+        # ────────────────────────────────────
+        #  Stage 6 — Approve Production
+        # ────────────────────────────────────
+        - Name: ApproveProd
+          Actions:
+            - Name: ProdApproval
+              ActionTypeId:
+                Category: Approval
+                Owner: AWS
+                Provider: Manual
+                Version: "1"
+              Configuration:
+                NotificationArn: !Ref ProdApprovalTopic
+                CustomData: !Sub >-
+                  Approve deployment of ${ApplicationName} to PRODUCTION?
+                  Staging stack: ${ApplicationName}-staging-stack is live.
+              RunOrder: 1
+
+        # ────────────────────────────────────
+        #  Stage 7 — Deploy to PRODUCTION
+        # ────────────────────────────────────
+        - Name: DeployProd
+          Actions:
+            - Name: CreateChangeSet-Prod
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: "1"
+              Configuration:
+                ActionMode: CHANGE_SET_REPLACE
+                StackName: !Sub "${ApplicationName}-prod-stack"
+                ChangeSetName: !Sub "${ApplicationName}-prod-changeset"
+                TemplatePath: BuildOutput::packaged.yaml
+                Capabilities: CAPABILITY_IAM,CAPABILITY_NAMED_IAM,CAPABILITY_AUTO_EXPAND
+                RoleArn: !GetAtt CloudFormationExecutionRole.Arn
+                ParameterOverrides: '{"Stage": "prod"}'
+              InputArtifacts:
+                - Name: BuildOutput
+              RunOrder: 1
+
+            - Name: ExecuteChangeSet-Prod
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CloudFormation
+                Version: "1"
+              Configuration:
+                ActionMode: CHANGE_SET_EXECUTE
+                StackName: !Sub "${ApplicationName}-prod-stack"
+                ChangeSetName: !Sub "${ApplicationName}-prod-changeset"
+              RunOrder: 2
+
+  # ═══════════════════════════════════════════
+  #  EventBridge — auto-trigger on push
+  # ═══════════════════════════════════════════
+  CodeCommitEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${ApplicationName}-codecommit-trigger"
+      Description: Triggers the pipeline when code is pushed to the monitored branch.
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.codecommit
+        detail-type:
+          - CodeCommit Repository State Change
+        resources:
+          - !Sub "arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${RepositoryName}"
+        detail:
+          event:
+            - referenceCreated
+            - referenceUpdated
+          referenceType:
+            - branch
+          referenceName:
+            - !Ref BranchName
+      Targets:
+        - Arn: !Sub "arn:aws:codepipeline:${AWS::Region}:${AWS::AccountId}:${Pipeline}"
+          Id: PipelineTarget
+          RoleArn: !GetAtt EventBridgeRole.Arn
+
+# ═══════════════════════════════════════════════
+#  Outputs
+# ═══════════════════════════════════════════════
+Outputs:
+  PipelineName:
+    Description: Name of the CI/CD pipeline.
+    Value: !Ref Pipeline
+
+  PipelineUrl:
+    Description: Console URL for the pipeline.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/codesuite/codepipeline/pipelines/${Pipeline}/view"
+
+  ArtifactBucketName:
+    Description: S3 bucket for build and pipeline artifacts (versioned).
+    Value: !Ref ArtifactBucket
+
+  DevStackName:
+    Description: CloudFormation stack for the DEV environment.
+    Value: !Sub "${ApplicationName}-dev-stack"
+
+  StagingStackName:
+    Description: CloudFormation stack for the STAGING environment.
+    Value: !Sub "${ApplicationName}-staging-stack"
+
+  ProdStackName:
+    Description: CloudFormation stack for the PRODUCTION environment.
+    Value: !Sub "${ApplicationName}-prod-stack"
+
+  StagingApprovalTopicArn:
+    Description: SNS topic ARN for staging approval notifications.
+    Value: !Ref StagingApprovalTopic
+
+  ProdApprovalTopicArn:
+    Description: SNS topic ARN for production approval notifications.
+    Value: !Ref ProdApprovalTopic

@@ -1,0 +1,70 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Demo serverless app — Hello World API with environment-aware config.
+  Designed to work with the reusable multi-environment CI/CD pipeline.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment stage (passed by the pipeline).
+
+Mappings:
+  StageConfig:
+    dev:
+      MemorySize: 128
+      Timeout: 10
+      LogLevel: DEBUG
+    staging:
+      MemorySize: 256
+      Timeout: 15
+      LogLevel: INFO
+    prod:
+      MemorySize: 512
+      Timeout: 30
+      LogLevel: WARN
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+        LOG_LEVEL: !FindInMap [StageConfig, !Ref Stage, LogLevel]
+
+Resources:
+  HelloFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "my-serverless-app-${Stage}-hello"
+      Handler: app.lambda_handler
+      CodeUri: src/
+      MemorySize: !FindInMap [StageConfig, !Ref Stage, MemorySize]
+      Timeout: !FindInMap [StageConfig, !Ref Stage, Timeout]
+      Events:
+        HelloApi:
+          Type: Api
+          Properties:
+            Path: /hello
+            Method: get
+        HealthApi:
+          Type: Api
+          Properties:
+            Path: /health
+            Method: get
+
+Outputs:
+  HelloApi:
+    Description: API Gateway endpoint URL
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
+
+  HelloFunction:
+    Description: Lambda Function ARN
+    Value: !GetAtt HelloFunction.Arn
